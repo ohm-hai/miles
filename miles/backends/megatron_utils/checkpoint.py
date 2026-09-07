@@ -1,12 +1,9 @@
 import logging
 import os
 import re
-import time
-from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import torch.distributed as dist
-from megatron.core.utils import unwrap_model
 
 # TODO: may need to copy those 2 functions and do refactoring.
 from megatron.training.checkpointing import load_checkpoint as _load_checkpoint_megatron
@@ -16,8 +13,7 @@ from megatron.training.global_vars import get_args
 from miles.utils import megatron_bridge_utils
 from miles_plugins.models.deepseek_v4.arguments import assert_checkpoint_is_current, is_dsv4_model
 
-from .lora_utils import _is_adapter_param_name, is_lora_enabled, is_lora_model, load_lora_adapter, save_lora_checkpoint
-from .model_provider import LinearForLastLayer
+from .lora_utils import is_lora_enabled, is_lora_model, load_lora_adapter, save_lora_checkpoint
 
 try:
     # Here we patch out the `validate_non_overlapping_shards_metadata` in both functions
@@ -102,34 +98,11 @@ logger = logging.getLogger(__name__)
 __all__ = ["save_checkpoint", "save_checkpoint_with_lora", "load_checkpoint"]
 
 
-@contextmanager
-def _exclude_adapter_params_from_sharded_state_dict(models):
-    originals = []
-    for model in unwrap_model(models):
-        original = model.sharded_state_dict
-        originals.append((model, original))
-
-        def sharded_state_dict(*args, _original=original, **kwargs):
-            state_dict = _original(*args, **kwargs)
-            return {name: value for name, value in state_dict.items() if not _is_adapter_param_name(name)}
-
-        model.sharded_state_dict = sharded_state_dict
-
-    try:
-        yield
-    finally:
-        for model, original in originals:
-            model.sharded_state_dict = original
-
-
 def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_context, skip_load_to_model_and_opt):
     # ref: how megatron `load_checkpoint` gets directory
     args = get_args()
 
     load_path = args.load
-    load_started = time.perf_counter()
-    if dist.get_rank() == 0:
-        logger.info("Starting checkpoint load from %s", load_path)
 
     has_local_checkpoint_manager = "local_checkpoint_manager" in (checkpointing_context or {})
     if has_local_checkpoint_manager:
@@ -142,17 +115,13 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
     if has_local_checkpoint_manager or _is_megatron_checkpoint(load_path):
         if not has_local_checkpoint_manager and is_dsv4_model(args):
             assert_checkpoint_is_current(load_path)
-        sharded_state_dict_context = (
-            _exclude_adapter_params_from_sharded_state_dict(ddp_model) if is_lora_enabled(args) else nullcontext()
+        result = _load_checkpoint_megatron(
+            ddp_model=ddp_model,
+            optimizer=optimizer,
+            opt_param_scheduler=opt_param_scheduler,
+            checkpointing_context=checkpointing_context,
+            skip_load_to_model_and_opt=skip_load_to_model_and_opt,
         )
-        with sharded_state_dict_context:
-            result = _load_checkpoint_megatron(
-                ddp_model=ddp_model,
-                optimizer=optimizer,
-                opt_param_scheduler=opt_param_scheduler,
-                checkpointing_context=checkpointing_context,
-                skip_load_to_model_and_opt=skip_load_to_model_and_opt,
-            )
     else:
         result = _load_checkpoint_hf(
             ddp_model=ddp_model,
@@ -182,8 +151,6 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                     f"Training will start with freshly initialized adapter weights."
                 )
 
-    if dist.get_rank() == 0:
-        logger.info("Checkpoint load from %s completed in %.2f seconds", load_path, time.perf_counter() - load_started)
     return result
 
 
@@ -212,30 +179,13 @@ def _is_megatron_checkpoint(path: str | Path) -> bool:
     )
 
 
-@contextmanager
-def _hide_critic_value_head_from_hf_load(ddp_model):
-    value_heads = [
-        (chunk, name, head)
-        for chunk in unwrap_model(ddp_model)
-        for name, head in chunk.named_children()
-        if isinstance(head, LinearForLastLayer)
-    ]
-    for chunk, name, _ in value_heads:
-        delattr(chunk, name)
-    try:
-        yield
-    finally:
-        for chunk, name, head in value_heads:
-            setattr(chunk, name, head)
-
-
 def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str):
     assert args.megatron_to_hf_mode == "bridge", "Only bridge mode is supported for loading HF checkpoint"
     from megatron.bridge import AutoBridge
 
     logger.info(f"Load checkpoint from HuggingFace model into Megatron (path={load_path})")
 
-    with megatron_bridge_utils.patch_megatron_model(ddp_model), _hide_critic_value_head_from_hf_load(ddp_model):
+    with megatron_bridge_utils.patch_megatron_model(ddp_model):
         bridge = AutoBridge.from_hf_pretrained(load_path, trust_remote_code=True)
         bridge.load_hf_weights(ddp_model)
 

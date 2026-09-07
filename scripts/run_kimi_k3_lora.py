@@ -393,6 +393,12 @@ def _execute_train(args: ScriptArgs) -> None:
         "SGLANG_JIT_ROUTE_RADIX": "1",
         # sglang's membind pins the whole TMS host backup to one NUMA node, which cannot hold it
         "SGLANG_NUMA_BIND_V2": os.environ.get("SGLANG_NUMA_BIND_V2", "0"),
+        # Route the K3 experts through aiter's SiTU path (matches the official K3 cookbook);
+        # without these the experts run a non-SiTU path and produce garbage.
+        "SGLANG_USE_AITER": os.environ.get("SGLANG_USE_AITER", "1"),
+        "SGLANG_AITER_K3_OPT": os.environ.get("SGLANG_AITER_K3_OPT", "1"),
+        "AITER_FLYDSL_FORCE": os.environ.get("AITER_FLYDSL_FORCE", "1"),
+        "AITER_SITUV2_A8W4": os.environ.get("AITER_SITUV2_A8W4", "1"),
     }
     # Ray's runtime_env replaces the actor env; without the JIT cache dirs the KDA kernels recompile every run
     for cache_var in ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"):
