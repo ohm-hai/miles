@@ -1,11 +1,13 @@
 import asyncio
 import concurrent.futures
 import threading
+import weakref
 from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
@@ -145,6 +147,33 @@ def _run(updater: WeightUpdater, *, rank: int = 0, weight_version: int = 1) -> N
         return updater.update_weights(weight_version=weight_version)
 
 
+def test_completed_publication_bucket_is_released_before_preparing_the_next():
+    """Both the sender loop and timing wrapper must release a consumed input."""
+    updater = _make_updater(_make_engines([]))
+    references = []
+
+    class Buckets:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if references:
+                assert references[-1]() is None, "the completed bucket survives into the next gather"
+            if len(references) == 3:
+                raise StopIteration
+            tensor = torch.empty(4)
+            references.append(weakref.ref(tensor))
+            return [("weight", tensor)]
+
+    updater._hf_weight_iterator.iter_hf_weights.side_effect = lambda *args, **kwargs: Buckets()
+    # A recording mock would retain its call arguments and defeat the lifetime
+    # being tested. Real protocols must own any asynchronously retained storage.
+    updater.protocol.send_bucket = lambda bucket: None
+    assert _run(updater)
+    assert len(references) == 3
+    assert all(reference() is None for reference in references)
+
+
 def _phases(calls: list[tuple[int, str, dict]]) -> list[str]:
     phases: list[str] = []
     for _engine_index, name, _kwargs in calls:
@@ -216,7 +245,9 @@ class TestWeightUpdateSessionFrame:
         for method in phases:
             assert _engines_called(calls, method) == list(range(_ENGINE_COUNT))
         assert _kwargs_of(calls, "pause_generation") == [{"mode": pause_generation_mode}] * _ENGINE_COUNT
-        assert _kwargs_of(calls, "begin_weight_update") == [{"selector": "all", "sync_base": True}] * _ENGINE_COUNT
+        assert _kwargs_of(calls, "begin_weight_update") == [
+            {"selector": "all", "sync_base": True, "verify_lora_checksums": True}
+        ] * _ENGINE_COUNT
         assert _kwargs_of(calls, "update_weight_version") == [{"weight_version": "1"}] * _ENGINE_COUNT
 
     def test_in_place_pause_mode_skips_the_flush(self):

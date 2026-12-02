@@ -12,6 +12,7 @@ from sglang.srt.utils import MultiprocessingSerializer
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.parallel import ParallelState
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
+from miles.backends.training_utils.weight_update.profiling import publication_stage
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
 from miles.backends.training_utils.weight_update.session import check_weight_sync_results
@@ -166,6 +167,7 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
             ipc_gather_src=self._ipc_gather_src,
             ipc_gather_group=self._ipc_gather_group,
             selector=self._selector,
+            metrics=self.update_weight_metrics,
         )
         if self.use_distribute and self._is_distributed_src_rank:
             futures_distributed = update_weights_from_distributed(
@@ -177,12 +179,14 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
             )
             if futures_distributed:
                 futures = (futures or []) + futures_distributed
-        check_weight_sync_results(async_utils.wait_futures(futures or []), is_lora=False)
+        with publication_stage(self.update_weight_metrics, "receiver_ack"):
+            check_weight_sync_results(async_utils.wait_futures(futures or []), is_lora=False)
         # Only the gather source receives the engine RPC future, but every rank
         # owns storage referenced by the gathered CUDA IPC handles. Keep each
         # producer bucket alive until its consumer has completed the import.
         if self._ipc_gather_group is not None:
-            dist.barrier(group=self._ipc_gather_group)
+            with publication_stage(self.update_weight_metrics, "producer_barrier"):
+                dist.barrier(group=self._ipc_gather_group)
         del long_lived_tensors
 
     def after_engines_resumed(self) -> None:
@@ -197,6 +201,7 @@ def _send_to_colocated_engine(
     ipc_gather_src,
     ipc_gather_group,
     selector: str = "all",
+    metrics: dict[str, float] | None = None,
 ) -> tuple[list[Future], Any]:
     # Placeholder ranks (GPU slots reserved but no engine) have no gather group.
     # gather_object is only collective among group members, so we skip entirely.
@@ -220,21 +225,24 @@ def _send_to_colocated_engine(
 
     serialized_tensors: list = []
     for _dtype, named_tensors in converted_named_tensors_by_dtypes.items():
-        flattened_tensor_bucket = FlattenedTensorBucket(named_tensors=named_tensors)
-        flattened_tensor_data = {
-            "flattened_tensor": flattened_tensor_bucket.get_flattened_tensor(),
-            "metadata": flattened_tensor_bucket.get_metadata(),
-        }
+        with publication_stage(metrics, "ipc_pack"):
+            flattened_tensor_bucket = FlattenedTensorBucket(named_tensors=named_tensors)
+            flattened_tensor_data = {
+                "flattened_tensor": flattened_tensor_bucket.get_flattened_tensor(),
+                "metadata": flattened_tensor_bucket.get_metadata(),
+            }
         long_live_tensors.append(flattened_tensor_data)
-        serialized_tensors.append(MultiprocessingSerializer.serialize(flattened_tensor_data, output_str=True))
+        with publication_stage(metrics, "ipc_serialize"):
+            serialized_tensors.append(MultiprocessingSerializer.serialize(flattened_tensor_data, output_str=True))
 
     serialized_named_tensors = [None] * dist.get_world_size(ipc_gather_group) if is_gather_src else None
-    dist.gather_object(
-        serialized_tensors,
-        object_gather_list=serialized_named_tensors,
-        dst=ipc_gather_src,
-        group=ipc_gather_group,
-    )
+    with publication_stage(metrics, "ipc_gather"):
+        dist.gather_object(
+            serialized_tensors,
+            object_gather_list=serialized_named_tensors,
+            dst=ipc_gather_src,
+            group=ipc_gather_group,
+        )
 
     futures: list[Future] = []
     if is_gather_src:

@@ -20,6 +20,7 @@ from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.parallel import ParallelState
 from miles.backends.training_utils.weight_update.conn_status import ConnStatusManager
+from miles.backends.training_utils.weight_update.profiling import timed_buckets
 from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol
 from miles.backends.training_utils.weight_update.receiver_pool import ReceiverPools
 from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
@@ -79,6 +80,7 @@ class WeightUpdater:
         self._lora_sync_config = lora_sync_config
         self._registered_adapters: set[str] = set()
         self._receiver_pools = ReceiverPools()
+        self._publication_metrics: dict[str, float] = {}
 
     def receiver_pool(self, pool_id: str):
         return self._receiver_pools.activate(self, pool_id)
@@ -134,7 +136,10 @@ class WeightUpdater:
 
     def pop_metrics(self) -> dict[str, float]:
         """Return and clear the protocol's metrics; the actor drains them onto the step log."""
-        return self.protocol.pop_metrics()
+        metrics = self.protocol.pop_metrics()
+        metrics.update(self._publication_metrics)
+        self._publication_metrics = {}
+        return metrics
 
     @torch.no_grad()
     def update_weights(self, weight_version: int) -> bool:
@@ -169,13 +174,20 @@ class WeightUpdater:
         records_checksums = protocol.is_sender and (driver or not self._hf_weight_iterator.placement.gather_pp)
         with timer("update_weights_implementation"):
             pbar = tqdm(desc=f"[{protocol.group_name}] Update weights", total=0) if protocol.is_sender else None
-            for bucket in self._hf_weight_iterator.iter_hf_weights(
+            buckets = self._hf_weight_iterator.iter_hf_weights(
                 self.weights_getter(),
                 include_base=sync_base,
                 adapters=adapters,
                 materialize=protocol.is_sender,
-            ):
+            )
+            for bucket in timed_buckets(buckets, self._publication_metrics):
                 if protocol.is_sender:
+                    key = "weight_publication/local_tensor_bytes"
+                    self._publication_metrics[key] = self._publication_metrics.get(key, 0) + sum(
+                        tensor.numel() * tensor.element_size() for _, tensor in bucket
+                    )
+                    key = "weight_publication/local_buckets"
+                    self._publication_metrics[key] = self._publication_metrics.get(key, 0) + 1
                     if metadata is not None and records_checksums:
                         record_lora_metadata(bucket, metadata)
                     if checksums is not None and records_checksums:
@@ -184,6 +196,10 @@ class WeightUpdater:
                     with timer("weight_publication_transport"):
                         protocol.send_bucket(bucket)
                     pbar.update(1)
+                # Do not retain this caller's input reference while preparing
+                # the next bucket. Protocols own storage for pending transfers;
+                # CUDA IPC has already awaited the receiver and producer barrier.
+                del bucket
             protocol.after_base_weights()
             dist.barrier(group=get_gloo_group())
         if checksums is not None:

@@ -149,6 +149,7 @@ class TestConnect:
 class TestColocatedBaseSend:
     def test_bucket_storage_is_released_after_all_ipc_consumers_finish(self) -> None:
         protocol = UpdateWeightFromTensor.__new__(UpdateWeightFromTensor)
+        protocol.update_weight_metrics = {}
         protocol.use_distribute = False
         protocol._ipc_engine = MagicMock()
         protocol._ipc_gather_src = 0
@@ -211,3 +212,33 @@ class TestObservedWorldSize:
         assert protocol.rollout_engines == engines[:3]
         assert protocol.distributed_rollout_engines == engines[3:]
         connect.assert_called_once_with("miles", engines[3:], engine_gpu_counts=[2])
+
+
+def test_publication_metrics_do_not_change_ipc_payload_or_ownership(monkeypatch):
+    from miles.backends.training_utils.weight_update import profiling
+
+    clock = iter(range(100))
+    monkeypatch.setattr(profiling, "perf_counter", lambda: next(clock))
+    monkeypatch.setattr(f"{_TENSOR_MODULE}.FlattenedTensorBucket", _FakeFlattenedTensorBucket)
+    monkeypatch.setattr(f"{_TENSOR_MODULE}.MultiprocessingSerializer", _FakeMultiprocessingSerializer)
+    metrics = {}
+    engine = _SerialProbeEngine()
+    with patch(f"{_TENSOR_MODULE}.dist") as dist_mock:
+        dist_mock.get_rank.return_value = 0
+        dist_mock.get_world_size.return_value = 1
+        dist_mock.gather_object.side_effect = _gather_object_onto_source
+        futures, retained = _send_to_colocated_engine(
+            [("original", torch.ones(2))],
+            ipc_engine=engine,
+            ipc_gather_src=0,
+            ipc_gather_group=object(),
+            metrics=metrics,
+        )
+        async_utils.wait_futures(futures)
+    assert engine.received == ["serialized:original"]
+    assert retained[0]["flattened_tensor"] == "original"
+    assert metrics == {
+        "perf/weight_publication/ipc_pack_time": 1,
+        "perf/weight_publication/ipc_serialize_time": 1,
+        "perf/weight_publication/ipc_gather_time": 1,
+    }

@@ -85,7 +85,9 @@ class TestWeightUpdateSessionFanOut:
         begin_weight_update(_make_updaters(clients), "draft", sync_base=False)
 
         for client in clients:
-            assert client.calls == [("begin_weight_update", {"selector": "draft", "sync_base": False})]
+            assert client.calls == [
+                ("begin_weight_update", {"selector": "draft", "sync_base": False, "verify_lora_checksums": True})
+            ]
 
     def test_the_lora_checksum_manifest_reaches_every_cell(self) -> None:
         """An unverified engine could serve an adapter that never finished streaming."""
@@ -95,7 +97,9 @@ class TestWeightUpdateSessionFanOut:
         end_weight_update(_make_updaters(clients), expected_lora_checksums=checksums)
 
         for client in clients:
-            assert client.calls == [("end_weight_update", {"expected_lora_checksums": checksums})]
+            assert client.calls == [
+                ("end_weight_update", {"expected_lora_checksums": checksums, "expected_lora_metadata": None})
+            ]
 
 
 class TestSetWeightVersion:
