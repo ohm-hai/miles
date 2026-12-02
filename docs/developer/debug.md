@@ -217,6 +217,13 @@ absolute child paths. Restoring under a different directory can cause a miss.
 FLA's `FLA_CACHE_RESULTS=1` enables disk persistence of tuning results; it is
 already the default in the pinned 0.5.2.
 
+CUDA's driver JIT cache is separate from Triton's cache. Set `CUDA_CACHE_PATH`
+before CUDA initialization and snapshot/restore it alongside `TRITON_CACHE_DIR`
+(the Linux default is commonly `~/.nv/ComputeCache`). A restored Triton cache
+can create no new cubins while the driver still does substantial first-use
+work. Include the driver version in cache identity and measure both caches;
+Triton cache hits alone do not establish a fully warm first update.
+
 Acceptance needs a cold process, a fresh process using the cache, and a fresh
 pod restoring the archive. Check that warm runs create/rewrite no binaries;
 cache files merely existing is insufficient. Count prewarm/archive/restore
