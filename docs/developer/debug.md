@@ -156,6 +156,73 @@ The trainer's offload and reload cycle is colliding with the engine's static mem
 `--sglang-mem-fraction-static` to 0.7 or 0.6. See
 [Training Backends](/user-guide/training-backend) for the layout and offload knobs.
 
+## Slow first actor update
+
+Separate model loading/baseline evaluation, actor forward/backward, optimizer
+offload/step, communication and weight publication before attributing a long
+restart to compilation. A pipeline rank waiting in `recv_forward` can be waiting
+for another rank's cold compiler; inspect the active rank and new compiler
+artifacts before diagnosing a collective hang. Serving warmup does not warm
+training backward kernels. Warm every pipeline stage/node before entering the
+training pipeline; warming only the first stage leaves later stages cold.
+
+### FLA convolution under dynamic packing
+
+FLA 0.5.2 keys short-convolution autotuning on an unused token-count bucket
+`NB`, and also declares that bucket `tl.constexpr`. New packed lengths therefore
+retune and compile the same arithmetic. The CUDA Dockerfiles backport both
+[FLA #1154](https://github.com/fla-org/flash-linear-attention/pull/1154) and
+[#1388](https://github.com/fla-org/flash-linear-attention/pull/1388): removing the
+tuning key alone still leaves repeated compilation. Older image digests do not
+gain this fix just by updating Miles Python sources; rebuild the image or apply
+the same patch to a separately pinned FLA source before worker startup. Preserve
+the existing KDA compatibility patch when using 0.5.2. Legitimate dtype, layout
+and alignment variants still compile on first use.
+
+The same image also backports [FLA #1615](https://github.com/fla-org/flash-linear-attention/pull/1615):
+L2Norm keeps useful row-count tuning ranges but rounds their bucket to a power
+of two, limiting variant growth under KDA variable-length packing. Kernel
+arithmetic is unchanged. Use `--operation l2norm` in the diagnostic below to
+measure that component separately.
+
+Check the effective convolution backend in the training workers: `mix` uses
+Triton forward/CUDA backward, while `triton` uses Triton for both. In FLA 0.5.2,
+the context-parallel convolution path selects Triton regardless of this setting.
+
+The CUDA-only diagnostic uses synthetic K3 TP8 rank-local shapes, with no
+checkpoint download or optimizer step:
+
+```bash
+python tools/benchmark_fla_conv_compile.py \
+  --output /tmp/conv-cold --cache-dir /tmp/conv-cache/triton \
+  --channels 1536 --lengths 8192 9216 10001 32768
+```
+
+It measures forward/backward, tuning-key growth, compiled variants and cache
+file creation/rewrites. `--save-tensors` records synthetic outputs/gradients;
+`--reference /tmp/conv-cold` checks another source against them. Use fresh output
+directories for each process and an unchanged cache path to test disk reuse.
+`--operation kda --backends mix` additionally runs the native KimiDeltaAttention
+module with K3 rank-local heads and TP1 communication. This does not qualify
+full-model training speed or distributed pipeline behavior.
+
+### Reusing caches after a restart
+
+Set cache paths before Python imports and propagate them to every worker, not
+only the driver. Use node-local active caches with a namespace bound to the GPU model/compute
+capability, image, compiler/library versions and patched source identity. Archive completed
+caches to durable storage after writers stop, and restore them **at the same
+absolute path** before starting workers: Triton's group metadata contains
+absolute child paths. Restoring under a different directory can cause a miss.
+FLA's `FLA_CACHE_RESULTS=1` enables disk persistence of tuning results; it is
+already the default in the pinned 0.5.2.
+
+Acceptance needs a cold process, a fresh process using the cache, and a fresh
+pod restoring the archive. Check that warm runs create/rewrite no binaries;
+cache files merely existing is insufficient. Count prewarm/archive/restore
+time separately. Prewarming representative forward/backward shapes moves
+first-use work earlier; persistent reuse avoids paying it again.
+
 ## Common kernel pitfalls
 
 | Symptom | Likely culprit |

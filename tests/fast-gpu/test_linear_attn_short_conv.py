@@ -12,7 +12,7 @@ import torch.nn.functional as F
 from tests.ci.ci_register import register_cuda_ci, register_rocm_ci
 
 register_cuda_ci(
-    est_time=60, suite="stage-b-2-gpu-h200", labels=["precision"], hardware=["hopper", "blackwell"], num_gpus=1
+    est_time=180, suite="stage-b-2-gpu-h200", labels=["precision"], hardware=["hopper", "blackwell"], num_gpus=1
 )
 
 register_rocm_ci(est_time=90, suite="stage-c-2-gpu-mi350", labels=["precision"])
@@ -25,6 +25,18 @@ from miles_plugins.models import linear_attn  # noqa: E402
 
 def _conv(channels):
     return linear_attn.ShardedShortConv(channels, 4, tp_group=None, device="cuda", dtype=torch.bfloat16)
+
+
+def _kernel_cache_sizes(kernels):
+    sizes = []
+    for kernel in kernels:
+        while not hasattr(kernel, "cache"):
+            kernel = kernel.fn
+        jit = kernel.fn
+        while not hasattr(jit, "device_caches"):
+            jit = jit.fn
+        sizes.append((len(kernel.cache), sum(len(v[0]) for v in jit.device_caches.values())))
+    return tuple(sizes)
 
 
 def _reference(x, weight, cu_seqlens):
@@ -91,9 +103,6 @@ def test_new_packed_lengths_reuse_convolution_specializations():
     conv = _conv(768)
     conv.backend = "triton"
 
-    def cache_sizes():
-        return tuple((len(k.fn.cache), sum(len(v[0]) for v in k.fn.fn.device_caches.values())) for k in kernels)
-
     sizes = []
     for length in (2048, 3072):
         conv.weight.grad = None
@@ -103,7 +112,24 @@ def test_new_packed_lengths_reuse_convolution_specializations():
         output.backward(torch.ones_like(output))
         torch.cuda.synchronize()
         assert torch.isfinite(output).all() and torch.isfinite(x.grad).all()
-        sizes.append(cache_sizes())
+        sizes.append(_kernel_cache_sizes(kernels))
+    assert all(tuned > 0 and compiled > 0 for tuned, compiled in sizes[0])
+    assert sizes[0] == sizes[1]
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="CUDA image backport qualification")
+def test_kda_l2norm_reuses_a_power_of_two_row_bucket():
+    from fla.modules.l2norm import l2norm, l2norm_bwd_kernel, l2norm_fwd_kernel
+
+    sizes = []
+    for rows in (3 * 65536, 4 * 65536):
+        x = torch.randn(rows, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        output = l2norm(x)
+        output.backward(torch.ones_like(output))
+        torch.cuda.synchronize()
+        assert torch.isfinite(output).all() and torch.isfinite(x.grad).all()
+        sizes.append(_kernel_cache_sizes((l2norm_fwd_kernel, l2norm_bwd_kernel)))
+    assert all(tuned > 0 and compiled > 0 for tuned, compiled in sizes[0])
     assert sizes[0] == sizes[1]
 
 
