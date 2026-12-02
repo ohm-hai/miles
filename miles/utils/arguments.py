@@ -43,6 +43,7 @@ from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENA
 from miles.utils.audit_utils.config_snapshot.generated_value_registry import generated_value_registry
 from miles.utils.audit_utils.event_logger.logger import EVENTS_DIRNAME
 from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType
+from miles.utils.entropy_control import validate_entropy_control_args
 from miles.utils.environ import use_legacy_rollout_v1
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.file_arg_utils import resolve_file_arg
@@ -61,7 +62,6 @@ from miles.utils.object_store_config import (
 )
 from miles.utils.output_store.config import check_output_store_args
 from miles.utils.prompt_mean import validate_prompt_mean_args
-from miles.utils.entropy_control import validate_entropy_control_args
 from miles.utils.rollout_data_config import RolloutDatasetConfig, check_dataset_length_limits, load_rollout_data_config
 from miles.utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_args
 from miles.utils.run_uuid import generate_run_uuid, validate_run_uuid
@@ -1454,6 +1454,9 @@ def miles_validate_args(args):
         assert (
             not args.fully_async and args.advantage_estimator != "ppo"
         ), "Checkpoint lifecycle hooks require the single-actor synchronous driver"
+
+    if args.custom_iteration_end_hook_path is not None:
+        assert not args.fully_async, "Iteration-end hooks require the synchronous native driver"
 
     validate_lora_args(args)
     _validate_fused_lm_head_lora_targets(args)

@@ -9,12 +9,87 @@ from types import SimpleNamespace
 import pytest
 
 from miles.utils.checkpoint_lifecycle import CheckpointLifecycle
+from miles.utils.iteration_hook import iteration_end_hook
 
 
 def test_disabled_checkpoint_lifecycle_needs_no_deployment_module():
     lifecycle = CheckpointLifecycle.from_args(SimpleNamespace(custom_checkpoint_lifecycle_hook_path=None))
     asyncio.run(lifecycle.event("start"))
     asyncio.run(lifecycle.close())
+
+
+def test_disabled_iteration_callback_needs_no_deployment_module():
+    assert iteration_end_hook(SimpleNamespace(custom_iteration_end_hook_path=None)) is None
+
+
+def test_iteration_callback_resolves_native_config_and_rejects_async_functions():
+    from miles.utils.args.custom_function import CustomFunctionConfig
+    from miles.utils.args.custom_view import ImmutableNamespace
+    from miles.utils.function_registry import function_registry
+
+    selected = CustomFunctionConfig(path="fixture.iteration")
+    args = ImmutableNamespace(custom_iteration_end_hook_path=selected, marker="native-config")
+    observed = []
+
+    def callback(config, **kwargs):
+        observed.append((config.marker, kwargs))
+
+    with function_registry.temporary(selected.path, callback):
+        iteration_end_hook(args)(rollout_id=19, checkpoint_saved=True, evaluation_pending=False)
+    assert observed == [("native-config", {"rollout_id": 19, "checkpoint_saved": True, "evaluation_pending": False})]
+
+    async def unsupported(config, **kwargs):
+        pass
+
+    with function_registry.temporary(selected.path, unsupported), pytest.raises(ValueError, match="async function"):
+        iteration_end_hook(args)
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_native_iteration_callback_follows_eval_and_reports_pending_work(pending):
+    source = Path(__file__).resolve().parents[3] / "train.py"
+    tree = ast.parse(source.read_text())
+    train = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "train")
+    loop = next(n for n in train.body if isinstance(n, ast.For))
+    end = [
+        n
+        for n in loop.body
+        if isinstance(n, ast.If) and ast.unparse(n.test) in ("eval_due", "iteration_end is not None")
+    ]
+    wrapper = ast.parse("async def finish(): pass").body[0]
+    wrapper.body = end
+    events = []
+    driver_thread = threading.get_ident()
+
+    async def evaluate(rollout_id, **kwargs):
+        events.append(("evaluated", rollout_id))
+
+    async def prepare():
+        events.append(("prepared",))
+
+    def callback(**kwargs):
+        assert threading.get_ident() != driver_thread
+        events.append(("hook", kwargs))
+
+    namespace = dict(
+        asyncio=asyncio,
+        eval_due=True,
+        rollout_id=19,
+        checkpoint_saved=True,
+        args=SimpleNamespace(num_rollout=40),
+        inference_controller=SimpleNamespace(prepare_eval=prepare),
+        eval_dispatcher=SimpleNamespace(dispatch=evaluate, pending=[object()] if pending else []),
+        iteration_end=callback,
+    )
+    exec(
+        compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])), str(source), "exec"), namespace
+    )
+    asyncio.run(namespace["finish"]())
+    assert events == [
+        ("prepared",),
+        ("evaluated", 19),
+        ("hook", {"rollout_id": 19, "checkpoint_saved": True, "evaluation_pending": pending}),
+    ]
 
 
 def native_save(callback, *, fail_model=False):

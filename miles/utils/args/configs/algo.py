@@ -81,6 +81,14 @@ class AlgoConfig(PolicyAggregationConfig):
             "Phases: start, ready, before_save, after_save, close. Runs outside trainer collectives."
         ),
     ] = None
+    custom_iteration_end_hook_path: A[
+        CustomFunctionConfig | None,
+        Arg(
+            help="Optional synchronous driver hook after an iteration: "
+            "hook(args, *, rollout_id, checkpoint_saved, evaluation_pending). "
+            "Runs outside trainer collectives. Async evaluation may still be active."
+        ),
+    ] = None
     num_critic_only_steps: A[
         int,
         Arg(
@@ -208,7 +216,10 @@ class AlgoConfig(PolicyAggregationConfig):
     ] = False
     entropy_control_mode: A[
         str,
-        Arg(choices=["off", "observe", "direct"], help="Original-response entropy feedback; observe leaves PG unchanged."),
+        Arg(
+            choices=["off", "observe", "direct"],
+            help="Original-response entropy feedback; observe leaves PG unchanged.",
+        ),
     ] = "off"
     entropy_control_source_commit: A[
         str | None,

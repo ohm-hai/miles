@@ -12,6 +12,7 @@ from miles.utils.async_utils import Disposer, with_disposer
 from miles.utils.checkpoint_lifecycle import CheckpointLifecycle
 from miles.utils.data import remove_rollout_data_refs, remove_train_output_refs
 from miles.utils.ft_utils.mini_ft_controller import maybe_start_mini_ft_controller
+from miles.utils.iteration_hook import iteration_end_hook
 from miles.utils.lora.utils import lora_rollout_enabled
 from miles.utils.misc import should_run_periodic_action
 from miles.utils.orchestration_utils import (
@@ -28,6 +29,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     assert not args.fully_async, "--fully-async requires the async driver: run train_async.py"
     capability = init_orchestration_script(startup_info, disposer=disposer)
     checkpoints = CheckpointLifecycle.from_args(args)
+    iteration_end = iteration_end_hook(args)
     disposer.add(checkpoints.close)
     await checkpoints.event("start")
     trainer_handles = create_trainer_handles(
@@ -149,9 +151,10 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         await rollout_executor.release(rollout_id)
 
         external_save = args.save_trigger_sentinel is not None and os.path.exists(args.save_trigger_sentinel)
-        if external_save or should_run_periodic_action(
+        checkpoint_saved = external_save or should_run_periodic_action(
             rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
-        ):
+        )
+        if checkpoint_saved:
             await save(rollout_id, force_sync=external_save)
             if args.keep_recent_checkpoints is not None:
                 await asyncio.to_thread(
@@ -185,6 +188,14 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         if eval_due:
             await inference_controller.prepare_eval()
             await eval_dispatcher.dispatch(rollout_id, force=rollout_id == args.num_rollout - 1)
+
+        if iteration_end is not None:
+            await asyncio.to_thread(
+                iteration_end,
+                rollout_id=rollout_id,
+                checkpoint_saved=checkpoint_saved,
+                evaluation_pending=bool(eval_dispatcher.pending),
+            )
 
         if (
             args.debug_exit_after_rollout is not None
