@@ -82,5 +82,30 @@ def test_chunked_conv_matches_single_call(monkeypatch, channels):
         assert ((a.float() - b.float()).norm() / b.float().norm()).item() < 1e-4
 
 
+@pytest.mark.skipif(torch.version.hip is not None, reason="CUDA image backport qualification")
+def test_new_packed_lengths_reuse_convolution_specializations():
+    """A new 1024-token bucket must not retune/recompile unchanged D/W kernels."""
+    from fla.modules.conv.triton.kernels import causal_conv1d_bwd_kernel, causal_conv1d_fwd_kernel
+
+    kernels = (causal_conv1d_fwd_kernel, causal_conv1d_bwd_kernel)
+    conv = _conv(768)
+    conv.backend = "triton"
+
+    def cache_sizes():
+        return tuple((len(k.fn.cache), sum(len(v[0]) for v in k.fn.fn.device_caches.values())) for k in kernels)
+
+    sizes = []
+    for length in (2048, 3072):
+        conv.weight.grad = None
+        x = torch.randn(1, length, 768, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        cu = torch.tensor([0, length // 2, length], device="cuda", dtype=torch.int32)
+        output = conv(x, cu_seqlens=cu)
+        output.backward(torch.ones_like(output))
+        torch.cuda.synchronize()
+        assert torch.isfinite(output).all() and torch.isfinite(x.grad).all()
+        sizes.append(cache_sizes())
+    assert sizes[0] == sizes[1]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

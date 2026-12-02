@@ -82,11 +82,15 @@ RUN pip install git+https://github.com/ISEEKYAN/mbridge.git@89eb10887887bc74853f
 # fla 0.5.2 computes BK = triton.next_power_of_2(K) inside a @triton.jit KDA kernel, which this triton
 # rejects at the first GLM-5.3-Flash trainer forward. Fixed upstream by
 # https://github.com/fla-org/flash-linear-attention/pull/1108; drop the patch once a release has it.
+# Avoid tuning/compiling a new short-conv variant for each packed token-count bucket.
+# Backports fla-org/flash-linear-attention#1154 and #1388 to the pinned 0.5.2.
+COPY docker/patch/fla_conv_reuse_specializations.patch /tmp/fla_conv_reuse_specializations.patch
 COPY docker/patch/fla_kda_hoist_next_power_of_2.patch /tmp/fla_kda_hoist_next_power_of_2.patch
 RUN pip install flash-linear-attention==0.5.2 && \
     FLA_DIR=$(python3 -c 'import importlib.util; print(importlib.util.find_spec("fla").submodule_search_locations[0])') && \
     patch --fuzz=0 -p1 -d "$FLA_DIR" < /tmp/fla_kda_hoist_next_power_of_2.patch && \
-    rm /tmp/fla_kda_hoist_next_power_of_2.patch
+    patch --fuzz=0 -p1 -d "$FLA_DIR" < /tmp/fla_conv_reuse_specializations.patch && \
+    rm /tmp/fla_kda_hoist_next_power_of_2.patch /tmp/fla_conv_reuse_specializations.patch
 # required for DeepSeek V4
 RUN pip install tilelang==0.1.14 apache-tvm-ffi==0.1.11
 # TileLang fp16 256-bit store fix on Blackwell: https://github.com/tile-ai/tilelang/pull/3158. Drop with TileLang > 0.1.14.
