@@ -11,11 +11,13 @@ setup(
     author="miles Team",
     name="miles",
     version="0.2.0",
-    packages=find_packages(include=["miles*", "miles_plugins*"]),
+    packages=find_packages(include=["miles*", "miles_plugins*", "k3_bi_kernels*"]),
     include_package_data=True,
     package_data={
         "miles.dashboard": ["static/*"],
         "miles.utils.chat_template_utils.templates": ["*.jinja"],
+        # JIT-compiled on first import on each node
+        "k3_bi_kernels": ["csrc/*.cu"],
     },
     install_requires=_fetch_requirements("requirements.txt"),
     extras_require={
