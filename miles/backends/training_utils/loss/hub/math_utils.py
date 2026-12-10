@@ -1033,7 +1033,19 @@ def calculate_log_probs_and_entropy(
     sampling_mask: torch.Tensor | None = None,
     temperature: float = 1.0,
     debug_unified_grad_fused_logprob: bool = False,
+    k3_bi_invariant: bool = False,
 ):
+    if k3_bi_invariant:
+        return _calculate_log_probs_and_entropy_k3_bi(
+            logits,
+            tokens,
+            tp_group,
+            with_entropy=with_entropy,
+            entropy_requires_grad=entropy_requires_grad,
+            chunk_size=chunk_size,
+            sampling_mask=sampling_mask,
+            temperature=temperature,
+        )
     if true_on_policy:
         assert temperature == 1.0, "true-on-policy scales logits in _iter_response_chunks"
         return _calculate_log_probs_and_entropy_true_on_policy(
@@ -1098,6 +1110,56 @@ def calculate_log_probs_and_entropy(
         if with_entropy:
             entropy = logits.new_zeros((0,), dtype=torch.float32)
 
+    return log_prob, entropy
+
+
+def _calculate_log_probs_and_entropy_k3_bi(
+    logits: torch.Tensor,
+    tokens: torch.Tensor,
+    tp_group: dist.ProcessGroup | None,
+    *,
+    with_entropy: bool,
+    entropy_requires_grad: bool,
+    chunk_size: int,
+    sampling_mask: torch.Tensor | None,
+    temperature: float,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Log-probs bit-identical to SGLang BI=1 scoring: ``bi_log_softmax`` over TP-gathered vocab rows.
+
+    Entropy is an observed or regularizing quantity rather than part of the parity contract, so it keeps
+    the regular vocab-parallel computation. Log-probs keep the ``[R, 1]`` shape of ``compute_log_probs``.
+    """
+    from k3_bi_kernels.megatron_patch import bi_chunked_token_logprobs
+
+    assert sampling_mask is None, "--k3-bi-invariant does not support sampling-support replay"
+    assert temperature == 1.0, "--k3-bi-invariant requires --rollout-temperature 1.0"
+    num_rows = logits.size(0)
+    group = tp_group if tp_group is not None and dist.get_world_size(tp_group) > 1 else None
+    log_prob = bi_chunked_token_logprobs(
+        logits,
+        tokens,
+        chunk_size=chunk_size if chunk_size > 0 else max(num_rows, 1),
+        tp_group=group,
+    ).unsqueeze(-1)
+
+    entropy = None
+    if with_entropy:
+        if num_rows == 0:
+            entropy = logits.new_zeros((0,), dtype=torch.float32)
+        else:
+            logits_chunks = logits.split(chunk_size, dim=0) if chunk_size > 0 else (logits,)
+            entropy_chunks = []
+            for logits_chunk in logits_chunks:
+                if entropy_requires_grad:
+                    entropy_chunks.append(
+                        compute_entropy_from_logits(_upcast_chunk_to_fp32(logits_chunk, 1.0), tp_group)
+                    )
+                else:
+                    with torch.no_grad():
+                        entropy_chunks.append(
+                            compute_entropy_from_logits(_upcast_chunk_to_fp32(logits_chunk.detach(), 1.0), tp_group)
+                        )
+            entropy = torch.cat(entropy_chunks, dim=0)
     return log_prob, entropy
 
 

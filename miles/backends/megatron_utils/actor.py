@@ -12,6 +12,7 @@ from torch_memory_saver import torch_memory_saver
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
 from miles.backends.megatron_utils.entropy_runtime import EntropyWorkerState
 from miles.backends.megatron_utils.hf_export import save_hf_model
+from miles.backends.megatron_utils.k3_bi import fake_quant_k3_bi_experts, patch_model_for_k3_bi
 from miles.backends.megatron_utils.lora.bridge_adapter_slots import BridgeAdapterSlots
 from miles.backends.megatron_utils.lora.checkpoint import build_adapter_slots
 from miles.backends.megatron_utils.lora.native.checkpoint import NativeAdapterSlots
@@ -238,6 +239,8 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         with ckpt_load_config.apply(args.backend):
             self.model, self.optimizer, self.opt_param_scheduler = build_model_and_optimizer(args, role=role)
+        if args.k3_bi_invariant:
+            patch_model_for_k3_bi(self.model)
         if routing_replay_manager.enabled and args.use_rollout_routing_replay:
             assign_routed_experts_streams(routing_replay_manager.replays, self.model)
         self._post_init_random_state = RandomState.capture()
@@ -298,6 +301,8 @@ class MegatronTrainRayActor(TrainRayActor):
                 overrider_for_loading=heal_load_overrides,
                 resume_from_ckpt=ckpt_load_config.resume_from_ckpt,
             )
+        if args.k3_bi_invariant:
+            fake_quant_k3_bi_experts(self.model)
 
         self._init_training_state()
 

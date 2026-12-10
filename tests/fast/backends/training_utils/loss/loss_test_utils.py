@@ -81,6 +81,7 @@ _ARGS_DEFAULTS = dict(
     log_probs_chunk_size=-1,
     log_probs_backend="torch",
     true_on_policy_mode=True,
+    k3_bi_invariant=False,
     debug_unified_grad_fused_logprob=False,
     # compute_advantages_and_returns
     advantage_estimator="grpo",

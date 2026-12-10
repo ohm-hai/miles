@@ -147,6 +147,11 @@ def validate_args(args):
         # True on-policy mode overrides the parsed setting to keep inference deterministic.
         args.sglang_enable_deterministic_inference = True
 
+    if args.k3_bi_invariant:
+        # BI=1 in the k3-bi-v4 SGLang branch is keyed on deterministic inference, and the MLA kernels on fa4.
+        args.sglang_enable_deterministic_inference = True
+        args.sglang_attention_backend = "fa4"
+
     if args.recompute_logprobs_via_prefill:
         # Prefill logprob recomputation overrides both parsed settings for deterministic scoring.
         args.sglang_enable_prefill_only_deterministic_inference = True

@@ -53,6 +53,7 @@ from miles.utils.arguments import (
     supports_partial_target_weight_update,
     validate_async_off_policy_correction,
     validate_compile_warmup,
+    validate_k3_bi_invariant_args,
     validate_log_probs_backend_args,
     validate_miles_ext_kernels_args,
     validate_skip_actor_forward_only,
@@ -1289,6 +1290,34 @@ def test_fused_log_probs_backend_rejects_what_it_does_not_cover(extra, vocab_siz
         validate_log_probs_backend_args(args)
 
 
+def _k3_bi_invariant_args(extra):
+    parser = argparse.ArgumentParser()
+    get_miles_extra_args_provider()(parser)
+    args = parser.parse_args(["--k3-bi-invariant", "--num-rollout", "1"] + extra + REQUIRED_ARGS)
+    args.use_sampling_support_replay = "--rollout-top-k" in extra  # derived by miles_validate_args
+    return args
+
+
+def test_k3_bi_invariant_accepts_the_bitwise_scoring_path():
+    validate_k3_bi_invariant_args(_k3_bi_invariant_args([]))
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--true-on-policy-mode"], "replaces --true-on-policy-mode"),
+        (["--log-probs-backend", "fused"], "use --log-probs-backend torch"),
+        (["--loss-type", "score_centering"], "does not support --loss-type score_centering"),
+        (["--rollout-top-k", "32"], "does not support sampling-support replay"),
+        (["--rollout-temperature", "0.7"], "requires --rollout-temperature 1.0"),
+    ],
+    ids=["true_on_policy", "fused_backend", "score_centering", "sampling_support_replay", "temperature"],
+)
+def test_k3_bi_invariant_rejects_what_breaks_bitwise_scoring(extra, message):
+    with pytest.raises(ValueError, match=message):
+        validate_k3_bi_invariant_args(_k3_bi_invariant_args(extra))
+
+
 def _fused_lm_head_args(extra):
     parser = argparse.ArgumentParser()
     get_miles_extra_args_provider()(parser)
@@ -1409,6 +1438,7 @@ def test_sglang_parallel_sizes_keep_server_args_destinations():
     )
     args.rollout_num_gpus_per_engine = 8
     args.true_on_policy_mode = False
+    args.k3_bi_invariant = False
     args.sglang_enable_dp_attention = True
     args.loss_type = "policy_loss"
     args.use_session_server = False
@@ -3356,6 +3386,7 @@ def test_sglang_parallel_sizes_use_short_namespace_fields(parallel_args, expecte
 
     args.rollout_num_gpus_per_engine = 8
     args.true_on_policy_mode = False
+    args.k3_bi_invariant = False
     args.recompute_logprobs_via_prefill = False
     args.sglang_router_policy = None
     args.loss_type = "policy_loss"

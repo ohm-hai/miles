@@ -37,6 +37,17 @@ class TrainConfig(BaseConfig):
         ),
     ] = "te"
     true_on_policy_mode: A[bool, Arg(help="Whether to enable true-on-policy mode.")] = False
+    k3_bi_invariant: A[
+        bool,
+        Arg(
+            help=(
+                "Kimi-K3 bitwise train/infer invariance via k3_bi_kernels: patches the Megatron forward to the "
+                "SGLang BI=1 kernels, scores log-probs with bi_log_softmax, keeps routed-expert weights on the "
+                "MXFP4 grid, and forces SGLang deterministic inference with the fa4 attention backend. Requires the "
+                "k3_bi_kernels package and the k3-bi-v4 SGLang branch."
+            )
+        ),
+    ] = False
     train_env_vars: A[
         Any,
         Arg(

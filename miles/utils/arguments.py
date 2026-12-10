@@ -291,6 +291,10 @@ def parse_args_and_get_parser(
             )  # config-access-exempt: model-family schemas differ in optional compress_ratios metadata
             hf_validate_args(args, hf_config)
             validate_routed_expert_quantization_args(args, hf_config)
+            if args.k3_bi_invariant:
+                _validate_k3_bi_invariant_megatron_args(args, hf_config)
+        elif args.k3_bi_invariant:
+            raise ValueError("--k3-bi-invariant needs --hf-checkpoint to confirm a Kimi-K3 model.")
 
             if is_dsa(hf_config):
                 getter = getattr(
@@ -337,6 +341,8 @@ def parse_args_and_get_parser(
             args.num_layers = None
         if args.routed_expert_qat is not None or args.rollout_routed_expert_format is not None:
             raise ValueError("--routed-expert-qat and --rollout-routed-expert-format require the Megatron backend.")
+        if args.k3_bi_invariant:
+            raise ValueError("--k3-bi-invariant requires the Megatron backend.")
 
         if backend == "fsdp":
             assert args.context_parallel_size == 1, "Context parallelism is not supported for FSDP backend."
@@ -923,6 +929,31 @@ def validate_miles_ext_kernels_args(args) -> None:
         miles_ext_kernels.validate_args(args)
 
 
+def validate_k3_bi_invariant_args(args) -> None:
+    """Reject settings under which trainer log-probs cannot be bit-identical to SGLang BI=1 rollout."""
+    if not args.k3_bi_invariant:
+        return
+    if args.true_on_policy_mode:
+        raise ValueError("--k3-bi-invariant replaces --true-on-policy-mode for Kimi-K3; set only one.")
+    if args.log_probs_backend != "torch":
+        raise ValueError(
+            f"--k3-bi-invariant scores log-probs with bi_log_softmax; use --log-probs-backend torch, "
+            f"not {args.log_probs_backend}."
+        )
+    if args.loss_type == "score_centering":
+        raise ValueError("--k3-bi-invariant does not support --loss-type score_centering.")
+    if args.use_sampling_support_replay:
+        raise ValueError(
+            "--k3-bi-invariant scores over the full vocabulary as SGLang does; it does not support "
+            f"sampling-support replay (--rollout-top-p {args.rollout_top_p}, --rollout-top-k {args.rollout_top_k})."
+        )
+    if args.rollout_temperature != 1.0:
+        raise ValueError(
+            f"--k3-bi-invariant requires --rollout-temperature 1.0, got {args.rollout_temperature}; "
+            "temperature-scaled logits are not part of the validated BI=1 scoring path."
+        )
+
+
 def validate_log_probs_backend_args(args) -> None:
     """Reject settings the fused log-prob ops do not cover, at startup rather than mid-run."""
     backend = args.log_probs_backend
@@ -1276,6 +1307,7 @@ def miles_validate_args(args):
     validate_rollout_topk_logprobs_args(args)
 
     validate_log_probs_backend_args(args)
+    validate_k3_bi_invariant_args(args)
 
     if not args.use_session_server and args.tito_model != TITOTokenizerType.DEFAULT.value:
         raise ValueError(
@@ -2272,6 +2304,41 @@ def validate_routed_expert_quantization_args(args, hf_config) -> None:
 # Models whose routed-expert layout keeps each 1x32 MXFP4 block of the trained weight intact through
 # the conversion to the rollout checkpoint, so that rounding in training matches the rollout encoding.
 _ROUTED_EXPERT_QAT_MODEL_TYPES = ("deepseek_v4",)
+
+
+_K3_BI_TENSOR_PARALLEL_SIZES = (1, 2, 4, 8)
+
+
+def _validate_k3_bi_invariant_megatron_args(args, hf_config) -> None:
+    if hf_config.model_type != "kimi_k3":
+        raise ValueError(f"--k3-bi-invariant supports model type 'kimi_k3', not {hf_config.model_type!r}.")
+    if args.tensor_model_parallel_size not in _K3_BI_TENSOR_PARALLEL_SIZES:
+        # bi_gemm's fixed global split-K (S=8) must divide evenly across TP ranks.
+        raise ValueError(
+            f"--k3-bi-invariant supports --tensor-model-parallel-size in {_K3_BI_TENSOR_PARALLEL_SIZES}, "
+            f"got {args.tensor_model_parallel_size}."
+        )
+    if args.context_parallel_size != 1:
+        raise ValueError("--k3-bi-invariant does not support context parallelism (--context-parallel-size).")
+    # Megatron defaults the expert TP size to the TP size; expert TP splits linear_fc2 along its input dim.
+    if (args.expert_tensor_parallel_size or args.tensor_model_parallel_size) != 1:
+        raise ValueError("--k3-bi-invariant requires --expert-tensor-parallel-size 1.")
+    if (
+        args.cuda_graph_impl != "none"
+        or getattr(args, "enable_cuda_graph", False)
+        or getattr(args, "external_cuda_graph", False)
+    ):  # config-access-exempt: Megatron's validate_args maps these deprecated flags to cuda_graph_impl and deletes them
+        raise ValueError("--k3-bi-invariant does not support Megatron CUDA graphs (--cuda-graph-impl).")
+    # Routed-expert weights are rounded onto the MXFP4 grid in place, which is only straight-through when an
+    # optimizer keeps separate fp32 master weights and overwrites the rounded copies after every step.
+    if args.fp16:
+        raise ValueError("--k3-bi-invariant requires bf16 training; the BI kernels are BF16.")
+    if args.use_precision_aware_optimizer and str(args.main_params_dtype) not in ("fp32", "torch.float32"):
+        raise ValueError("--k3-bi-invariant requires fp32 master weights (--main-params-dtype fp32).")
+    if args.fp8_param_gather:
+        raise ValueError("--k3-bi-invariant does not support FP8 primary weights (--fp8-param-gather).")
+    if is_lora_enabled(args):
+        raise ValueError("--k3-bi-invariant does not support LoRA.")
 
 
 def _validate_routed_expert_qat_args(args, hf_config) -> None:

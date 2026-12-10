@@ -82,6 +82,7 @@ def test_score_centering_enables_fp32_lm_head(loss_type: str | None, explicit_fp
     args.loss_type = loss_type
     args.rollout_num_gpus_per_engine = 1
     args.true_on_policy_mode = False
+    args.k3_bi_invariant = False
     args.recompute_logprobs_via_prefill = False
     args.use_session_server = False
     args.sglang_router_policy = None
@@ -90,6 +91,25 @@ def test_score_centering_enables_fp32_lm_head(loss_type: str | None, explicit_fp
     validate_args(args)
 
     assert args.sglang_enable_fp32_lm_head is (explicit_fp32 or loss_type == "score_centering")
+
+
+@pytest.mark.parametrize("k3_bi_invariant", [False, True])
+def test_k3_bi_invariant_forces_deterministic_fa4_rollout(k3_bi_invariant: bool) -> None:
+    """BI=1 rollout kernels are keyed on deterministic inference and the fa4 MLA backend."""
+    args = _parse_sglang_args(["--sglang-attention-backend", "flashinfer"])
+    args.loss_type = None
+    args.rollout_num_gpus_per_engine = 1
+    args.true_on_policy_mode = False
+    args.k3_bi_invariant = k3_bi_invariant
+    args.recompute_logprobs_via_prefill = False
+    args.use_session_server = False
+    args.sglang_router_policy = None
+    args.sglang_router_ip = None
+
+    validate_args(args)
+
+    assert bool(args.sglang_enable_deterministic_inference) is k3_bi_invariant
+    assert args.sglang_attention_backend == ("fa4" if k3_bi_invariant else "flashinfer")
 
 
 class TestParserMethodRestoration:
@@ -128,6 +148,7 @@ def test_rollout_kv_cache_dtype_defaults_to_the_platform_choice(
     args.loss_type = None
     args.rollout_num_gpus_per_engine = 1
     args.true_on_policy_mode = False
+    args.k3_bi_invariant = False
     args.recompute_logprobs_via_prefill = False
     args.use_session_server = False
     args.sglang_router_policy = None
